@@ -2,10 +2,15 @@ package ru.student.drivenext.data
 
 import android.content.Context
 import android.net.Uri
+import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.json.JSONArray
 import ru.student.drivenext.BuildConfig
+import ru.student.drivenext.domain.Account
+import ru.student.drivenext.domain.Car
+import ru.student.drivenext.domain.DashboardRepository
 import ru.student.drivenext.domain.AuthOutcome
 import ru.student.drivenext.domain.AuthRepository
 import ru.student.drivenext.domain.RegistrationData
@@ -19,10 +24,75 @@ import java.time.format.DateTimeFormatter
 class SupabaseAuthRepository(
     private val context: Context,
     private val session: SessionRepository
-) : AuthRepository {
+) : AuthRepository, DashboardRepository {
     private val baseUrl = BuildConfig.SUPABASE_URL.trimEnd('/')
     private val key = BuildConfig.SUPABASE_KEY
     private val oauthPreferences = context.getSharedPreferences("drivenext_oauth", Context.MODE_PRIVATE)
+
+    override suspend fun cars(query: String): List<Car> = withContext(Dispatchers.IO) {
+        val token = activeToken()
+        val body = JSONObject().put("query", query).toString().toByteArray()
+        val cars = mutableListOf<Car>()
+        do {
+            val page = JSONArray(requestBytes("POST", "/rest/v1/rpc/search_cars?order=id.asc&limit=100&offset=${cars.size}",
+                body, "application/json", token).decodeToString())
+            for (i in 0 until page.length()) {
+                val row = page.getJSONObject(i)
+                cars += Car(row.getLong("id"), row.getString("make"), row.getString("model"),
+                    row.getInt("price_per_day"), row.getString("transmission"),
+                    row.getString("fuel"), row.getInt("seats"))
+            }
+        } while (page.length() == 100)
+        cars
+    }
+
+    override suspend fun account(): Account = withContext(Dispatchers.IO) {
+        val token = activeToken()
+        val user = request("GET", "/auth/v1/user", token = token)
+        val meta = user.optJSONObject("user_metadata") ?: JSONObject()
+        val userId = user.getString("id")
+        val response = requestBytes("GET",
+            "/rest/v1/profiles?id=eq.$userId&select=first_name,surname,avatar_path",
+            null, "application/json", token).decodeToString()
+        val profile = JSONArray(response).optJSONObject(0) ?: JSONObject()
+        val email = user.optString("email")
+        val name = listOf(profile.optString("first_name"), profile.optString("surname"))
+            .filter { it.isNotBlank() }.joinToString(" ")
+            .ifBlank { meta.optString("full_name") }
+            .ifBlank { email.substringBefore('@') }
+            .ifBlank { "Пользователь DriveNext" }
+        val path = meta.optString("drivenext_avatar").ifBlank {
+            if (profile.isNull("avatar_path")) "" else profile.optString("avatar_path")
+        }
+        val avatar = if (path.startsWith("$userId/")) {
+            try {
+                val bytes = requestBytes("GET",
+                    "/storage/v1/object/authenticated/identity-documents/${Uri.encode(path, "/")}",
+                    null, "application/json", token)
+                val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                options.inSampleSize = maxOf(1, maxOf(options.outWidth, options.outHeight) / 256)
+                options.inJustDecodeBounds = false
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            } catch (_: SupabaseRequestException) {
+                null
+            }
+        } else null
+        Account(name, email, avatar)
+    }
+
+    override suspend fun replaceAvatar(uri: String): Unit = withContext(Dispatchers.IO) {
+        val token = activeToken()
+        val id = checkNotNull(session.userId())
+        val path = upload(id, "avatar", uri, token)
+        request("PUT", "/auth/v1/user",
+            JSONObject().put("data", JSONObject().put("drivenext_avatar", path)), token)
+    }
+
+    private suspend fun activeToken(): String {
+        if (!session.hasValidAccessToken()) check(refreshSession()) { "Войдите в аккаунт снова." }
+        return checkNotNull(session.accessToken())
+    }
 
     override suspend fun signIn(email: String, password: String): AuthOutcome = withContext(Dispatchers.IO) {
         val response = try {
@@ -181,14 +251,14 @@ class SupabaseAuthRepository(
         token: String? = null, headers: Map<String, String> = emptyMap()
     ): JSONObject {
         val response = requestBytes(method, path, body?.toString()?.toByteArray(Charsets.UTF_8),
-            "application/json", token, headers)
+            "application/json", token, headers).decodeToString()
         return if (response.isBlank()) JSONObject() else JSONObject(response)
     }
 
     private fun requestBytes(
         method: String, path: String, body: ByteArray?, mime: String,
-        token: String?, headers: Map<String, String>
-    ): String {
+        token: String?, headers: Map<String, String> = emptyMap()
+    ): ByteArray {
         requireConfigured()
         val connection = URL(baseUrl + path).openConnection() as HttpURLConnection
         try {
@@ -206,18 +276,18 @@ class SupabaseAuthRepository(
                 connection.outputStream.use { it.write(body) }
             }
             val code = connection.responseCode
-            val text = (if (code in 200..299) connection.inputStream else connection.errorStream)
-                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val bytes = (if (code in 200..299) connection.inputStream else connection.errorStream)
+                ?.use { it.readBytes() } ?: byteArrayOf()
             if (code !in 200..299) {
                 val message = runCatching {
-                    val json = JSONObject(text)
+                    val json = JSONObject(bytes.decodeToString())
                     json.optString("msg").ifBlank {
                         json.optString("message").ifBlank { json.optString("error_description") }
                     }
                 }.getOrNull().orEmpty().ifBlank { "Ошибка сервера ($code)." }
                 throw SupabaseRequestException(code, message)
             }
-            return text
+            return bytes
         } finally {
             connection.disconnect()
         }

@@ -197,7 +197,7 @@ class MainViewModel(
     }
 
     fun finishSuccess() = navigate(Screen.HOME)
-    fun logout() { session.clear(); navigate(Screen.AUTH) }
+    fun logout() { session.clear(); navigate(Screen.LOGIN) }
 
     private fun runRequest(action: suspend () -> Unit) {
         _state.value = _state.value?.copy(busy = true)

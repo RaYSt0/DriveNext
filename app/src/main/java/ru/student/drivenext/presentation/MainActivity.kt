@@ -15,6 +15,8 @@ import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.ViewModelProvider
 import androidx.viewpager2.adapter.FragmentStateAdapter
 import androidx.viewpager2.widget.ViewPager2
@@ -34,6 +36,8 @@ class MainActivity : FragmentActivity() {
     private lateinit var viewModel: MainViewModel
     private lateinit var container: FrameLayout
     private lateinit var authScreens: AuthScreens
+    private lateinit var dashboard: DashboardViewModel
+    private lateinit var dashboardScreen: DashboardScreen
     private var renderedScreen: Screen? = null
     private var photoKind: PhotoKind? = null
     private var pendingCameraUri: Uri? = null
@@ -43,6 +47,9 @@ class MainActivity : FragmentActivity() {
             runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             photoKind?.let { viewModel.setPhoto(it, uri.toString()) }
         }
+    }
+    private val pickAvatar = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null && renderedScreen == Screen.HOME) dashboard.updateAvatar(uri.toString())
     }
     private val takePhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         if (success) photoKind?.let { kind -> pendingCameraUri?.let { viewModel.setPhoto(kind, it.toString()) } }
@@ -73,11 +80,28 @@ class MainActivity : FragmentActivity() {
                 ResolveDestinationUseCase(onboarding, session)
             )
         )[MainViewModel::class.java]
+        dashboard = ViewModelProvider(this, viewModelFactory {
+            initializer {
+                DashboardViewModel(auth, session, applicationContext.getSharedPreferences("drivenext_catalog", MODE_PRIVATE))
+            }
+        })[DashboardViewModel::class.java]
+        dashboardScreen = DashboardScreen(this, dashboard, {
+            pickAvatar.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }) {
+            dashboard.reset()
+            viewModel.logout()
+        }
+        dashboard.state.observe(this) {
+            if (renderedScreen == Screen.HOME) dashboardScreen.render(it)
+        }
         authScreens = AuthScreens(this, viewModel, ::choosePhoto) {
             viewModel.startGoogleSignIn { url -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
         }
         formBackCallback = object : OnBackPressedCallback(false) {
-            override fun handleOnBackPressed() { authScreens.handleBack() }
+            override fun handleOnBackPressed() {
+                if (renderedScreen != Screen.HOME) authScreens.handleBack()
+                else if (!dashboard.back()) finish()
+            }
         }
         onBackPressedDispatcher.addCallback(this, formBackCallback)
         viewModel.state.observe(this, ::render)
@@ -105,7 +129,7 @@ class MainActivity : FragmentActivity() {
 
     private fun render(state: AppUiState) {
         formBackCallback.isEnabled = state.screen in setOf(Screen.LOGIN, Screen.REGISTER_ONE,
-            Screen.REGISTER_TWO, Screen.REGISTER_THREE)
+            Screen.REGISTER_TWO, Screen.REGISTER_THREE, Screen.HOME)
         if (renderedScreen != state.screen) {
             renderedScreen = state.screen
             val layout = when (state.screen) {
@@ -115,8 +139,15 @@ class MainActivity : FragmentActivity() {
                 else -> null
             }
             container.removeAllViews()
-            if (layout == null) container.addView(authScreens.create(state.screen))
-            else LayoutInflater.from(this).inflate(layout, container, true)
+            when {
+                state.screen == Screen.HOME -> {
+                    container.addView(dashboardScreen.view())
+                    dashboard.open()
+                    dashboard.state.value?.let(dashboardScreen::render)
+                }
+                layout != null -> LayoutInflater.from(this).inflate(layout, container, true)
+                else -> container.addView(authScreens.create(state.screen))
+            }
             when (state.screen) {
                 Screen.SPLASH -> Unit
                 Screen.OFFLINE -> container.findViewById<Button>(R.id.retryButton)

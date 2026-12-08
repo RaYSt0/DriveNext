@@ -49,7 +49,6 @@ class AuthScreens(
         Screen.REGISTER_TWO -> stepTwo()
         Screen.REGISTER_THREE -> stepThree()
         Screen.SUCCESS -> success()
-        Screen.HOME -> home()
         else -> error("Нет формы для экрана $screen")
     }
 
@@ -240,16 +239,6 @@ class AuthScreens(
         root.addView(title("Регистрация завершена!", 27).apply { gravity = Gravity.CENTER; top(24) })
         root.addView(text("Добро пожаловать в DriveNext", 16, muted).apply { gravity = Gravity.CENTER; top(12) })
         root.addView(button("Далее") { viewModel.finishSuccess() }.apply { top(36) },
-            LinearLayout.LayoutParams(width, dp(54)))
-        return root
-    }
-
-    private fun home(): View {
-        backAction = null
-        val root = column().apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)) }
-        root.addView(title("DriveNext", 30).apply { gravity = Gravity.CENTER })
-        root.addView(text("Ваша следующая поездка начинается здесь", 16, muted).apply { gravity = Gravity.CENTER; top(12) })
-        root.addView(button("Выйти из аккаунта", outlined = true) { viewModel.logout() }.apply { top(36) },
             LinearLayout.LayoutParams(width, dp(54)))
         return root
     }

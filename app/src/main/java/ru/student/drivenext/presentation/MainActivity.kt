@@ -28,6 +28,9 @@ import ru.student.drivenext.data.AndroidNetworkRepository
 import ru.student.drivenext.data.PreferencesOnboardingRepository
 import ru.student.drivenext.data.PreferencesSessionRepository
 import ru.student.drivenext.data.SupabaseAuthRepository
+import ru.student.drivenext.data.RentalDatabase
+import ru.student.drivenext.data.RoomRentalRepository
+import ru.student.drivenext.domain.CarSubmission
 import ru.student.drivenext.domain.CheckInternetUseCase
 import ru.student.drivenext.domain.ResolveDestinationUseCase
 import java.io.File
@@ -41,6 +44,7 @@ class MainActivity : FragmentActivity() {
     private var renderedScreen: Screen? = null
     private var photoKind: PhotoKind? = null
     private var pendingCameraUri: Uri? = null
+    private var pendingCarCameraUri: Uri? = null
     private lateinit var formBackCallback: OnBackPressedCallback
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
@@ -55,6 +59,50 @@ class MainActivity : FragmentActivity() {
         if (success) photoKind?.let { kind -> pendingCameraUri?.let { viewModel.setPhoto(kind, it.toString()) } }
     }
 
+    // Галерея возвращает список URI. Камера добавляет по одному снимку через FileProvider.
+    private val pickCarPhotos = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(CarSubmission.MAX_PHOTOS)
+    ) { photos ->
+        photos.forEach { uri ->
+            runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+        dashboard.addCarPhotos(photos.map(Uri::toString))
+    }
+    private val takeCarPhoto = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val uri = pendingCarCameraUri
+        pendingCarCameraUri = null
+        if (uri != null && success && dashboard.state.value?.page == DashboardPage.CAR_PHOTOS) {
+            dashboard.addCarPhotos(listOf(uri.toString()))
+            val count = dashboard.state.value?.submission?.photos?.size ?: CarSubmission.MAX_PHOTOS
+            if (count < CarSubmission.MAX_PHOTOS) {
+                android.app.AlertDialog.Builder(this).setMessage("Сделать ещё один снимок?")
+                    .setPositiveButton("Снять") { _, _ -> launchCarCamera() }
+                    .setNegativeButton("Готово", null).show()
+            }
+        } else if (uri != null) {
+            runCatching { contentResolver.delete(uri, null, null) }
+        }
+    }
+
+    private fun launchCarCamera() {
+        val state = dashboard.state.value ?: return
+        if (state.page != DashboardPage.CAR_PHOTOS || state.submittingCar ||
+            state.submission.photos.size >= CarSubmission.MAX_PHOTOS || pendingCarCameraUri != null) return
+
+        try {
+            val directory = File(cacheDir, "car_photos").apply { mkdirs() }
+            val file = File.createTempFile("photo_", ".jpg", directory)
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            pendingCarCameraUri = uri
+            takeCarPhoto.launch(uri)
+        } catch (_: Exception) {
+            pendingCarCameraUri?.let { runCatching { contentResolver.delete(it, null, null) } }
+            pendingCarCameraUri = null
+            android.app.AlertDialog.Builder(this).setMessage("Камера недоступна. Выберите фотографии из галереи.")
+                .setPositiveButton("ОК", null).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
@@ -62,6 +110,7 @@ class MainActivity : FragmentActivity() {
         container = findViewById(R.id.screenContainer)
         photoKind = savedInstanceState?.getString("photo_kind")?.let { PhotoKind.valueOf(it) }
         pendingCameraUri = savedInstanceState?.getString("camera_uri")?.let(Uri::parse)
+        pendingCarCameraUri = savedInstanceState?.getString("car_camera_uri")?.let(Uri::parse)
         ViewCompat.setOnApplyWindowInsetsListener(container) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             view.setPadding(0, bars.top, 0, bars.bottom)
@@ -82,15 +131,25 @@ class MainActivity : FragmentActivity() {
         )[MainViewModel::class.java]
         dashboard = ViewModelProvider(this, viewModelFactory {
             initializer {
-                DashboardViewModel(auth, session, applicationContext.getSharedPreferences("drivenext_catalog", MODE_PRIVATE))
+                DashboardViewModel(auth, session,
+                    applicationContext.getSharedPreferences("drivenext_catalog", MODE_PRIVATE),
+                    RoomRentalRepository(RentalDatabase.open(applicationContext)))
             }
         })[DashboardViewModel::class.java]
-        dashboardScreen = DashboardScreen(this, dashboard, {
-            pickAvatar.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-        }) {
-            dashboard.reset()
-            viewModel.logout()
-        }
+        dashboardScreen = DashboardScreen(
+            this, dashboard,
+            pickAvatar = {
+                pickAvatar.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            pickCarPhotos = {
+                pickCarPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            takeCarPhoto = ::launchCarCamera,
+            logout = {
+                dashboard.reset()
+                viewModel.logout()
+            }
+        )
         dashboard.state.observe(this) {
             if (renderedScreen == Screen.HOME) dashboardScreen.render(it)
         }
@@ -124,6 +183,7 @@ class MainActivity : FragmentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         photoKind?.let { outState.putString("photo_kind", it.name) }
         pendingCameraUri?.let { outState.putString("camera_uri", it.toString()) }
+        pendingCarCameraUri?.let { outState.putString("car_camera_uri", it.toString()) }
         super.onSaveInstanceState(outState)
     }
 

@@ -2,7 +2,9 @@ package ru.student.drivenext.data
 
 import android.content.Context
 import android.net.Uri
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -10,6 +12,7 @@ import org.json.JSONArray
 import ru.student.drivenext.BuildConfig
 import ru.student.drivenext.domain.Account
 import ru.student.drivenext.domain.Car
+import ru.student.drivenext.domain.CarSubmission
 import ru.student.drivenext.domain.DashboardRepository
 import ru.student.drivenext.domain.AuthOutcome
 import ru.student.drivenext.domain.AuthRepository
@@ -29,6 +32,7 @@ class SupabaseAuthRepository(
     private val key = BuildConfig.SUPABASE_KEY
     private val oauthPreferences = context.getSharedPreferences("drivenext_oauth", Context.MODE_PRIVATE)
 
+    // функция search_cars возвращает каталог или результаты поиска порциями.
     override suspend fun cars(query: String): List<Car> = withContext(Dispatchers.IO) {
         val token = activeToken()
         val body = JSONObject().put("query", query).toString().toByteArray()
@@ -37,22 +41,32 @@ class SupabaseAuthRepository(
             val page = JSONArray(requestBytes("POST", "/rest/v1/rpc/search_cars?order=id.asc&limit=100&offset=${cars.size}",
                 body, "application/json", token).decodeToString())
             for (i in 0 until page.length()) {
-                val row = page.getJSONObject(i)
-                cars += Car(row.getLong("id"), row.getString("make"), row.getString("model"),
-                    row.getInt("price_per_day"), row.getString("transmission"),
-                    row.getString("fuel"), row.getInt("seats"))
+                cars += parseCar(page.getJSONObject(i))
             }
         } while (page.length() == 100)
         cars
     }
 
+    // загружаем свежие данные одного автомобиля по ID.
+    override suspend fun car(id: Long): Car = withContext(Dispatchers.IO) {
+        val response = requestBytes("GET", "/rest/v1/cars?id=eq.$id&select=*&limit=1",
+            null, "application/json", activeToken()).decodeToString()
+        parseCar(JSONArray(response).getJSONObject(0))
+    }
+
+    private fun parseCar(row: JSONObject) = Car(row.getLong("id"), row.getString("make"),
+        row.getString("model"), row.getInt("price_per_day"), row.getString("transmission"),
+        row.getString("fuel"), row.getInt("seats"),
+        row.optString("address", ru.student.drivenext.domain.RentalTerms.demoAddress))
+
+    // Профиль собирается из Supabase Auth и таблицы profiles.
     override suspend fun account(): Account = withContext(Dispatchers.IO) {
         val token = activeToken()
         val user = request("GET", "/auth/v1/user", token = token)
         val meta = user.optJSONObject("user_metadata") ?: JSONObject()
         val userId = user.getString("id")
         val response = requestBytes("GET",
-            "/rest/v1/profiles?id=eq.$userId&select=first_name,surname,avatar_path",
+            "/rest/v1/profiles?id=eq.$userId&select=first_name,surname,patronymic,license_number,avatar_path",
             null, "application/json", token).decodeToString()
         val profile = JSONArray(response).optJSONObject(0) ?: JSONObject()
         val email = user.optString("email")
@@ -78,15 +92,70 @@ class SupabaseAuthRepository(
                 null
             }
         } else null
-        Account(name, email, avatar)
+        val driverName = listOf("surname", "first_name", "patronymic")
+            .map { if (profile.isNull(it)) "" else profile.optString(it) }
+            .filter { it.isNotBlank() }.joinToString(" ").ifBlank { meta.optString("full_name") }
+        Account(name, email, avatar, driverName, profile.optString("license_number"))
     }
 
+    // Загружаем фото в закрытое хранилище и сохраняем путь в метаданных аккаунта.
     override suspend fun replaceAvatar(uri: String): Unit = withContext(Dispatchers.IO) {
         val token = activeToken()
         val id = checkNotNull(session.userId())
         val path = upload(id, "avatar", uri, token)
         request("PUT", "/auth/v1/user",
             JSONObject().put("data", JSONObject().put("drivenext_avatar", path)), token)
+    }
+
+    private fun submissionExists(id: String, token: String): Boolean {
+        val existing = requestBytes("GET", "/rest/v1/car_submissions?id=eq.$id&select=id&limit=1",
+            null, "application/json", token).decodeToString()
+        return JSONArray(existing).length() > 0
+    }
+
+    // Снимки загружаются до отправки анкеты. Повторная попытка использует тот же ID.
+    override suspend fun submitCar(submission: CarSubmission): Unit = withContext(Dispatchers.IO) {
+        require(submission.hasAddress && submission.hasDetails && submission.photos.size in 1..CarSubmission.MAX_PHOTOS)
+        val token = activeToken()
+        val userId = checkNotNull(session.userId())
+        if (submissionExists(submission.id, token)) return@withContext
+
+        val paths = submission.photos.mapIndexed { index, photo ->
+            val path = "$userId/${submission.id}/${index + 1}.jpg"
+            val source = ImageDecoder.createSource(context.contentResolver, Uri.parse(photo))
+            val image = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                val width = info.size.width
+                val height = info.size.height
+                val scale = minOf(1.0, 1600.0 / maxOf(width, height))
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetSize(maxOf(1, (width * scale).toInt()), maxOf(1, (height * scale).toInt()))
+            }
+            val bytes = try {
+                ByteArrayOutputStream().use { output ->
+                    check(image.compress(Bitmap.CompressFormat.JPEG, 85, output))
+                    output.toByteArray()
+                }
+            } finally {
+                image.recycle()
+            }
+            requestBytes("POST", "/storage/v1/object/car-submission-photos/$path", bytes,
+                "image/jpeg", token, mapOf("x-upsert" to "true"))
+            path
+        }
+
+        val body = JSONObject()
+            .put("id", submission.id)
+            .put("address", submission.address.trim())
+            .put("production_year", submission.year.toInt())
+            .put("make", submission.make.trim())
+            .put("model", submission.model.trim())
+            .put("transmission", requireNotNull(submission.transmission).name)
+            .put("mileage", submission.mileage.toInt())
+            .put("description", submission.description.trim())
+            .put("photo_paths", JSONArray(paths))
+        requestBytes("POST", "/rest/v1/car_submissions?on_conflict=id",
+            body.toString().encodeToByteArray(), "application/json", token,
+            mapOf("Prefer" to "resolution=ignore-duplicates,return=minimal"))
     }
 
     private suspend fun activeToken(): String {

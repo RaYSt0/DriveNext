@@ -1,6 +1,23 @@
 package ru.student.drivenext.presentation
 
 import android.app.AlertDialog
+import android.app.DatePickerDialog
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Spinner
+import android.text.InputFilter
+import android.text.InputType
+import android.widget.EditText
+import androidx.core.widget.doAfterTextChanged
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -23,11 +40,17 @@ import androidx.recyclerview.widget.RecyclerView
 import ru.student.drivenext.R
 import ru.student.drivenext.domain.Account
 import ru.student.drivenext.domain.Car
+import ru.student.drivenext.domain.CarSubmission
+import ru.student.drivenext.domain.Transmission
+import ru.student.drivenext.domain.Booking
+import ru.student.drivenext.domain.RentalTerms
 
 class DashboardScreen(
     private val activity: MainActivity,
     private val model: DashboardViewModel,
     private val pickAvatar: () -> Unit,
+    private val pickCarPhotos: () -> Unit,
+    private val takeCarPhoto: () -> Unit,
     private val logout: () -> Unit
 ) {
     private val prefs = activity.getSharedPreferences("drivenext_display", 0)
@@ -50,11 +73,17 @@ class DashboardScreen(
     private var renderedAccount: Triple<Account?, Boolean, String?>? = null
     private var catalogStatus: Triple<Boolean, String?, Boolean>? = null
     private var adapter: CarAdapter? = null
+    private var rentalSnapshot: List<Any?>? = null
+    private val dateFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy")
 
     init {
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(navigation(), LinearLayout.LayoutParams(-1, dp(64)))
     }
+
+    private var submissionButton: Button? = null
+    private var photoSection: LinearLayout? = null
+    private var photoSnapshot: Triple<List<String>, Boolean, String?>? = null
 
     fun view(): View = root
 
@@ -69,22 +98,30 @@ class DashboardScreen(
             status = null
             accountBlock = null
             adapter = null
+            rentalSnapshot = null
+            submissionButton = null
+            photoSection = null
+            photoSnapshot = null
             content.removeAllViews()
             root.setBackgroundColor(background)
             root.removeViewAt(1)
-            root.addView(navigation(), LinearLayout.LayoutParams(-1, dp(64)))
+            root.addView(navigation().apply {
+                visibility = if (state.page in setOf(DashboardPage.RENTAL, DashboardPage.TRIP_SUCCESS,
+                    DashboardPage.ADD_CAR, DashboardPage.CAR_ADDRESS, DashboardPage.CAR_INFO,
+                    DashboardPage.CAR_PHOTOS, DashboardPage.CAR_SUCCESS)) View.GONE else View.VISIBLE
+            }, LinearLayout.LayoutParams(-1, dp(64)))
             when (state.page) {
                 DashboardPage.CATALOG -> catalog(state)
                 DashboardPage.SETTINGS -> settings()
                 DashboardPage.PROFILE -> profile()
-                DashboardPage.DETAILS, DashboardPage.RENTAL -> carPage(state)
-                DashboardPage.BOOKINGS -> {
-                    val section = scrollSection("Мои бронирования")
-                    section.addView(label("У вас пока нет бронирований.", 16, muted))
-                    section.addView(button("К автомобилям") { model.show(DashboardPage.CATALOG) })
-                }
-                DashboardPage.ADD_CAR -> scrollSection("Подключить свой автомобиль")
-                    .addView(label("Добавление автомобиля будет доступно после подключения сервиса для владельцев.", 16, muted))
+                DashboardPage.FAVORITES -> favorites()
+                DashboardPage.DETAILS, DashboardPage.RENTAL, DashboardPage.BOOKINGS,
+                DashboardPage.BOOKING_DETAILS, DashboardPage.TRIP_SUCCESS -> Unit
+                DashboardPage.ADD_CAR -> ownerIntro()
+                DashboardPage.CAR_ADDRESS -> ownerAddress(state.submission)
+                DashboardPage.CAR_INFO -> ownerDetails(state.submission)
+                DashboardPage.CAR_PHOTOS -> ownerPhotos()
+                DashboardPage.CAR_SUCCESS -> ownerSuccess()
             }
         }
         if (state.page == DashboardPage.CATALOG) {
@@ -116,6 +153,20 @@ class DashboardScreen(
                 }
             }
         }
+        if (state.page == DashboardPage.FAVORITES) {
+            adapter?.submitList(state.favorites)
+            heading?.apply {
+                text = state.favoritesError ?: if (state.favorites.isEmpty()) "Добавьте автомобиль через «Детали»." else ""
+                visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+            }
+        }
+        submissionButton?.isEnabled = when (state.page) {
+            DashboardPage.CAR_ADDRESS -> state.submission.hasAddress
+            DashboardPage.CAR_INFO -> state.submission.hasDetails
+            else -> true
+        }
+        renderOwnerPhotos(state)
+        renderRental(state)
         val accountSnapshot = Triple(state.account, state.loadingAccount, state.accountError)
         if (accountBlock != null && renderedAccount != accountSnapshot) {
             renderedAccount = accountSnapshot
@@ -123,6 +174,7 @@ class DashboardScreen(
         }
     }
 
+    // SearchView передаёт запрос во ViewModel, RecyclerView показывает каталог и результаты.
     private fun catalog(state: DashboardState) {
         content.isFocusableInTouchMode = true
         val header = column().apply { setPadding(dp(20), dp(14), dp(20), dp(8)) }
@@ -172,6 +224,7 @@ class DashboardScreen(
         }, LinearLayout.LayoutParams(-1, 0, 1f))
     }
 
+    // настройки открывают профиль, бронирования и другие разделы.
     private fun settings() {
         val section = scrollSection("Настройки", back = false)
         accountBlock = column().also(section::addView)
@@ -205,6 +258,7 @@ class DashboardScreen(
         })
     }
 
+    // профиль позволяет сменить аватар или выйти из аккаунта.
     private fun profile() {
         val section = scrollSection("Профиль")
         accountBlock = column().also(section::addView)
@@ -245,28 +299,336 @@ class DashboardScreen(
         }
     }
 
-    private fun carPage(state: DashboardState) {
-        val details = state.page == DashboardPage.DETAILS
-        val section = scrollSection(if (details) "Детали" else "Оформление аренды")
-        val car = state.selectedCar ?: return
-        section.addView(label(car.title, 24, bold = true))
-        section.addView(label(car.characteristics, 16, muted))
-        section.addView(label(car.rate, 20, accent, true))
-        if (details) section.addView(button("Забронировать", primary = true) { model.show(DashboardPage.RENTAL, car) })
-        else section.addView(label("Автомобиль выбран.", 16, muted))
+    private fun ownerIntro() {
+        val section = scrollSection("Стать арендодателем")
+        section.addView(label("Добавьте свой автомобиль в DriveNext", 18, bold = true))
+        section.addView(ownerInfo("Как это работает", "Укажите адрес, характеристики автомобиля и приложите фотографии."))
+        section.addView(ownerInfo("Фотографии", "Снимите автомобиль с нескольких сторон при хорошем освещении."))
+        section.addView(button("Начать", primary = true, action = model::advanceCarSubmission))
     }
 
+    private fun ownerInfo(title: String, description: String) = column().apply {
+        background = rounded(surface)
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+        addView(label(title, 17, bold = true))
+        addView(label(description, 15, muted))
+    }
+
+    private fun ownerAddress(draft: CarSubmission) {
+        val section = scrollSection("Добавление автомобиля")
+        section.addView(label("Где расположен автомобиль?", 17, bold = true))
+        section.ownerInput("Город, улица, дом", draft.address, 300) { value ->
+            model.updateSubmission { it.copy(address = value) }
+        }
+        submissionButton = button("Далее", primary = true, action = model::advanceCarSubmission).also(section::addView)
+    }
+
+    private fun ownerDetails(draft: CarSubmission) {
+        val section = scrollSection("Данные автомобиля")
+        section.ownerInput("Год выпуска", draft.year, 4, numeric = true) { value ->
+            model.updateSubmission { it.copy(year = value) }
+        }
+        section.ownerInput("Марка", draft.make, 80) { value ->
+            model.updateSubmission { it.copy(make = value) }
+        }
+        section.ownerInput("Модель", draft.model, 80) { value ->
+            model.updateSubmission { it.copy(model = value) }
+        }
+        val choices = Transmission.entries
+        val names = listOf("Выберите трансмиссию") + choices.map { it.label }
+        section.addView(label("Тип трансмиссии", 15, muted))
+        section.addView(Spinner(activity).apply {
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, names).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            minimumHeight = dp(48)
+            setSelection(draft.transmission?.let { choices.indexOf(it) + 1 } ?: 0)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>, view: View?, position: Int, id: Long) {
+                    (view as? TextView)?.setTextColor(ink)
+                    model.updateSubmission { it.copy(transmission = choices.getOrNull(position - 1)) }
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>) = Unit
+            }
+        })
+        section.ownerInput("Пробег, км", draft.mileage, 9, numeric = true) { value ->
+            model.updateSubmission { it.copy(mileage = value) }
+        }
+        section.ownerInput("Описание", draft.description, 2000, multiline = true) { value ->
+            model.updateSubmission { it.copy(description = value) }
+        }
+        submissionButton = button("Отправить", primary = true, action = model::advanceCarSubmission).also(section::addView)
+    }
+
+    private fun LinearLayout.ownerInput(
+        title: String, value: String, limit: Int, numeric: Boolean = false,
+        multiline: Boolean = false, change: (String) -> Unit
+    ) {
+        addView(label(title, 15, muted))
+        addView(input(title, value, if (numeric) InputType.TYPE_CLASS_NUMBER else InputType.TYPE_CLASS_TEXT).apply {
+            filters = arrayOf(InputFilter.LengthFilter(limit))
+            if (multiline) {
+                setSingleLine(false)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                minLines = 3
+                gravity = Gravity.TOP
+            }
+            setText(value)
+            doAfterTextChanged { change(it.toString()) }
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+    }
+
+    private fun ownerPhotos() {
+        val section = scrollSection("Фотографии автомобиля")
+        photoSection = column().also(section::addView)
+    }
+
+    private fun renderOwnerPhotos(state: DashboardState) {
+        val section = photoSection ?: return
+        val photos = state.submission.photos
+        val busy = state.submittingCar
+        val snapshot = Triple(photos, busy, state.submissionMessage)
+        if (photoSnapshot == snapshot) return
+        photoSnapshot = snapshot
+        section.removeAllViews()
+        section.addView(label("Фотографии · ${photos.size} из ${CarSubmission.MAX_PHOTOS}", 16, muted))
+        for (pair in photos.chunked(2)) {
+            val row = LinearLayout(activity)
+            pair.forEach { uri ->
+                val item = column().apply { setPadding(dp(4), dp(4), dp(4), dp(4)) }
+                val thumbnail = ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = rounded(surface)
+                    clipToOutline = true
+                    contentDescription = "Фотография автомобиля ${photos.indexOf(uri) + 1}"
+                }
+                item.addView(thumbnail, LinearLayout.LayoutParams(-1, dp(115)))
+                activity.lifecycleScope.launch {
+                    val bitmap = withContext(Dispatchers.IO) {
+                        runCatching {
+                            ImageDecoder.decodeBitmap(ImageDecoder.createSource(activity.contentResolver, Uri.parse(uri))) { decoder, info, _ ->
+                                decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 300))
+                            }
+                        }.getOrNull()
+                    }
+                    if (bitmap != null) thumbnail.setImageBitmap(bitmap)
+                }
+                item.addView(button("Удалить") {
+                    model.updateSubmission { it.copy(photos = it.photos - uri) }
+                }.apply { isEnabled = !busy })
+                row.addView(item, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            if (pair.size == 1) row.addView(View(activity), LinearLayout.LayoutParams(0, 0, 1f))
+            section.addView(row)
+        }
+        val canAdd = !busy && photos.size < CarSubmission.MAX_PHOTOS
+        section.addView(button("Выбрать из галереи", action = pickCarPhotos).apply { isEnabled = canAdd })
+        section.addView(button("Сделать фото", action = takeCarPhoto).apply { isEnabled = canAdd })
+        section.addView(button("Далее", primary = true, action = model::advanceCarSubmission).apply {
+            isEnabled = photos.isNotEmpty() && !busy
+        })
+        if (busy) {
+            section.addView(progress())
+            section.addView(label("Отправляем автомобиль и фотографии…", 15, muted))
+        }
+        state.submissionMessage?.let { section.addView(label(it, 15, muted)) }
+    }
+
+    private fun ownerSuccess() {
+        val section = scrollSection("Ваш автомобиль добавлен", back = false)
+        section.addView(label("✓ Заявка одобрена", 23, accent, true))
+        section.addView(button("На главную", primary = true) { model.show(DashboardPage.CATALOG) })
+    }
+
+    private fun renderRental(state: DashboardState) {
+        val booking = state.bookings.firstOrNull { it.id == state.selectedBookingId }
+        val snapshot = when (state.page) {
+            DashboardPage.DETAILS -> listOf(state.selectedCar, state.loadingDetails, state.detailError,
+                state.favorites.any { it.id == state.selectedCar?.id }, state.rentalBusy, state.rentalError)
+            DashboardPage.RENTAL -> listOf(state.selectedCar, state.draft.start, state.draft.end,
+                state.rentalBusy, state.rentalError, state.account?.license, state.account?.driverName)
+            DashboardPage.BOOKINGS -> listOf(state.bookings, state.bookingsError)
+            DashboardPage.BOOKING_DETAILS -> listOf(booking, state.rentalBusy, state.rentalError)
+            DashboardPage.TRIP_SUCCESS -> emptyList()
+            else -> return
+        }
+        if (rentalSnapshot == snapshot) return
+        rentalSnapshot = snapshot
+        content.removeAllViews()
+        when (state.page) {
+            DashboardPage.DETAILS -> details(state)
+            DashboardPage.RENTAL -> rentalForm(state)
+            DashboardPage.BOOKINGS -> bookings(state)
+            DashboardPage.BOOKING_DETAILS -> bookingDetails(state, booking)
+            DashboardPage.TRIP_SUCCESS -> scrollSection("Удачной поездки!", back = false).apply {
+                addView(label("Бронирование успешно создано.", 18, muted))
+                addView(button("Перейти к своим бронированиям", primary = true) { model.show(DashboardPage.BOOKINGS) })
+                addView(button("Домой") { model.show(DashboardPage.CATALOG) })
+            }
+            else -> Unit
+        }
+    }
+
+    // избранное использует те же карточки, что и каталог.
+    private fun favorites() {
+        content.addView(label("Избранное", 27, bold = true).apply {
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        })
+        heading = label("", 16, muted).apply { setPadding(dp(20), dp(8), dp(20), dp(8)) }
+            .also(content::addView)
+        val cars = CarAdapter()
+        adapter = cars
+        content.addView(RecyclerView(activity).apply {
+            layoutManager = LinearLayoutManager(activity)
+            adapter = cars
+            clipToPadding = false
+            setPadding(dp(20), 0, dp(20), dp(12))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+    }
+
+    // детали показывают данные машины, состояние сердца и переход к аренде.
+    private fun details(state: DashboardState) {
+        val section = scrollSection("Детали")
+        val car = state.selectedCar ?: return
+        section.carSummary(car)
+        if (state.loadingDetails) section.addView(progress())
+        state.detailError?.let {
+            section.addView(label(it, 15, muted))
+            section.addView(button("Повторить") { model.retryDetails() })
+        }
+        val favorite = state.favorites.any { it.id == car.id }
+        section.addView(button(if (favorite) "♥  В избранном" else "♡  В избранное", primary = favorite) {
+            model.toggleFavorite()
+        }.apply { isEnabled = !state.rentalBusy })
+        section.addView(button("Забронировать", primary = true) {
+            model.show(DashboardPage.RENTAL, car)
+        }.apply { isEnabled = !state.rentalBusy })
+        state.rentalError?.let { section.addView(label(it, 15, muted)) }
+    }
+
+    // форма принимает даты и данные водителя, показывает расчёт и отправляет заявку.
+    private fun rentalForm(state: DashboardState) {
+        val section = scrollSection("Оформление аренды")
+        val car = state.selectedCar ?: return
+        val draft = state.draft
+        section.carSummary(car)
+        section.addView(button("Начало · ${dateFormat.format(draft.start)}, 10:00 МСК") {
+            pickDate(draft.start, LocalDate.now(RentalTerms.zone)) { model.updateRentalDate(true, it) }
+        }.apply { isEnabled = !state.rentalBusy })
+        section.addView(button("Окончание · ${dateFormat.format(draft.end)}, 10:00 МСК") {
+            pickDate(draft.end, draft.start.plusDays(1)) { model.updateRentalDate(false, it) }
+        }.apply { isEnabled = !state.rentalBusy })
+        val driver = input("ФИО водителя", draft.driver, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
+        val license = input("Номер водительского удостоверения", draft.license, InputType.TYPE_CLASS_NUMBER)
+        license.filters = arrayOf(InputFilter.LengthFilter(10))
+        section.addView(driver)
+        section.addView(license)
+        driver.isEnabled = !state.rentalBusy
+        license.isEnabled = !state.rentalBusy
+        driver.doAfterTextChanged { model.updateDriver(it.toString(), license.text.toString()) }
+        license.doAfterTextChanged { model.updateDriver(driver.text.toString(), it.toString()) }
+        section.costs(draft.days * car.price, draft.days * RentalTerms.insuranceDaily, RentalTerms.deposit)
+        state.rentalError?.let { section.addView(label(it, 15, muted)) }
+        if (state.rentalBusy) section.addView(progress())
+        section.addView(button("Продолжить", primary = true, action = model::confirmRental)
+            .apply { isEnabled = !state.rentalBusy })
+    }
+
+    private fun input(hintText: String, value: String, type: Int) = EditText(activity).apply {
+        hint = hintText
+        contentDescription = hintText
+        inputType = type
+        setSingleLine()
+        setTextColor(ink)
+        setHintTextColor(muted)
+        setText(value)
+    }
+
+    private fun pickDate(selected: LocalDate, minimum: LocalDate, onSelect: (LocalDate) -> Unit) {
+        DatePickerDialog(activity, { _, year, month, day -> onSelect(LocalDate.of(year, month + 1, day)) },
+            selected.year, selected.monthValue - 1, selected.dayOfMonth).apply {
+            datePicker.minDate = minimum.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        }.show()
+    }
+
+    // действующие заявки открываются для просмотра, остальные попадают в историю.
+    private fun bookings(state: DashboardState) {
+        val section = scrollSection("Мои бронирования")
+        state.bookingsError?.let { section.addView(label(it, 16, muted)) }
+        val now = System.currentTimeMillis()
+        val (active, history) = state.bookings.partition { it.isActive(now) }
+        section.addView(label("Активные", 19, bold = true))
+        if (active.isEmpty()) section.addView(label("Активных бронирований нет.", 15, muted))
+        active.sortedBy { it.draft.start }.forEach { booking ->
+            section.addView(button("${booking.car.title}\nНачало · ${dateFormat.format(booking.draft.start)}, 10:00 МСК") {
+                model.openBooking(booking)
+            })
+        }
+        section.addView(label("История", 19, bold = true).apply { setPadding(0, dp(12), 0, dp(6)) })
+        if (history.isEmpty()) section.addView(label("История пока пуста.", 15, muted))
+        history.forEach { booking ->
+            val status = if (booking.cancelled) "Отменено · период до" else "Завершено"
+            section.addView(label("${booking.car.title}\n$status ${dateFormat.format(booking.draft.end)}", 16, muted)
+                .apply { setPadding(0, 0, 0, dp(12)) })
+        }
+    }
+
+    // здесь видны данные заявки и кнопка отмены для активной аренды.
+    private fun bookingDetails(state: DashboardState, booking: Booking?) {
+        val section = scrollSection("Детали бронирования")
+        if (booking == null) {
+            section.addView(label("Бронирование не найдено.", 16, muted))
+            return
+        }
+        val active = booking.isActive(System.currentTimeMillis())
+        val status = when {
+            booking.cancelled -> "Отменено"
+            active -> "Одобрено"
+            else -> "Завершено"
+        }
+        section.addView(label("№ ${booking.id}  ·  $status", 17, accent, true))
+        section.carSummary(booking.car)
+        section.addView(label("${dateFormat.format(booking.draft.start)} — ${dateFormat.format(booking.draft.end)} · 10:00 МСК", 16))
+        section.addView(label("Водитель · ${booking.draft.driver}", 16))
+        section.addView(label("Удостоверение · ${booking.draft.license}", 16))
+        section.costs(booking.rentalCost, booking.insuranceCost, booking.deposit)
+        state.rentalError?.let { section.addView(label(it, 15, muted)) }
+        if (active) section.addView(button("Отменить бронирование") {
+            AlertDialog.Builder(activity).setTitle("Отменить бронирование?")
+                .setNegativeButton("Назад", null)
+                .setPositiveButton("Отменить") { _, _ -> model.cancelBooking() }.show()
+        }.apply { isEnabled = !state.rentalBusy })
+    }
+
+    private fun LinearLayout.carSummary(car: Car) {
+        addView(label(car.title, 24, bold = true))
+        addView(label(car.characteristics, 16, muted))
+        addView(label(car.rate, 20, accent, true))
+        addView(label(car.address, 15, muted))
+    }
+
+    private fun LinearLayout.costs(rental: Long, insurance: Long, deposit: Long) {
+        addView(label("Аренда за весь период · $rental ₽", 16).apply { setPadding(0, dp(12), 0, 0) })
+        addView(label("Страховка · $insurance ₽", 16))
+        addView(label("Итого · ${rental + insurance} ₽", 20, accent, true))
+        addView(label("Возвращаемый депозит · $deposit ₽", 15, muted))
+    }
+
+    // нижняя панель переключает разделы и выделяет активную вкладку.
     private fun navigation() = LinearLayout(activity).apply {
         setBackgroundColor(surface)
         val page = renderedPage
         val tabs = listOf(
             Triple("⌂", "Главная", DashboardPage.CATALOG),
-            Triple("▤", "Бронирования", DashboardPage.BOOKINGS),
+            Triple("♡", "Избранное", DashboardPage.FAVORITES),
             Triple("⚙", "Настройки", DashboardPage.SETTINGS)
         )
         for ((icon, title, target) in tabs) {
             val selected = when (page) {
-                DashboardPage.BOOKINGS -> target == page
+                DashboardPage.FAVORITES -> target == page
+                DashboardPage.BOOKINGS, DashboardPage.BOOKING_DETAILS -> target == DashboardPage.SETTINGS
                 DashboardPage.SETTINGS, DashboardPage.PROFILE, DashboardPage.ADD_CAR -> target == DashboardPage.SETTINGS
                 else -> target == DashboardPage.CATALOG
             }
@@ -320,6 +682,7 @@ class DashboardScreen(
 
     private fun dp(value: Int) = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
 
+    // адаптер связывает автомобили с карточками, DiffUtil сравнивает ID и содержимое.
     private inner class CarAdapter : ListAdapter<Car, CarHolder>(object : DiffUtil.ItemCallback<Car>() {
         override fun areItemsTheSame(old: Car, new: Car) = old.id == new.id
         override fun areContentsTheSame(old: Car, new: Car) = old == new
